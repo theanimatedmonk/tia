@@ -99,7 +99,8 @@ One WebSocket at `wss://<tunnel-host>/locket?token=<device token>`. Text frames 
 
 | Direction | Frame | Content | When |
 |---|---|---|---|
-| Locket to backend | Text | `{"type":"hello","fw":"0.1.0"}` | After connecting |
+| Locket to backend | Text | `{"type":"hello","fw":"0.1.0","rssi":-55}` | After connecting |
+| Locket to backend | Text | `{"type":"status","rssi":-55}` | Every 10 s |
 | Locket to backend | Text | `{"type":"start","turn":<n>}` | BOOT pressed |
 | Locket to backend | Binary | 3,200 bytes of PCM (100 ms) | While BOOT is held |
 | Locket to backend | Text | `{"type":"end","turn":<n>}` | BOOT released |
@@ -107,7 +108,9 @@ One WebSocket at `wss://<tunnel-host>/locket?token=<device token>`. Text frames 
 | Backend to locket | Text | `{"type":"state","state":"done"}` | Claude finished |
 | Backend to locket | Text | `{"type":"state","state":"error","msg":"..."}` | Any failure |
 
-The backend rejects connections with a wrong token. `turn` is a counter the locket increments, so late messages from an old turn can be ignored.
+The backend rejects connections with a wrong token. `turn` is a counter the locket increments, so late messages from an old turn can be ignored. Backend `state` messages also carry `"turn":<n>`, and the locket ignores a message for a different turn.
+
+The locket sends `start` only after BOOT is held for 300 ms. It records from the moment of the press, so the first 300 ms of audio is not lost. A shorter tap sends nothing.
 
 ## Backend
 
