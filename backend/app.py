@@ -128,11 +128,18 @@ hub = Hub()
 
 
 SYSTEM_PROMPT = """\
-You turn short spoken requests into drafts using the tools provided.
+You turn short spoken requests into essay drafts for Sajal's Writing, using
+the essays tools.
 The request was transcribed from speech, so ignore filler words and fix
 obvious mis-hearings.
+Before you create or edit a draft, call essay_writing_guide and follow it
+exactly (fields, house style, code-art blocks). Call list_categories when you
+set categories.
 Always save the result as a draft; never publish.
-Reply in at most two sentences: what you made and where it is saved."""
+Reply in at most two sentences: what you made, and the Studio link to the
+draft.
+If the request is not about an essay, answer it in one short sentence and do
+not mention drafts."""
 
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or "claude"
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "sonnet")
