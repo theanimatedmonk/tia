@@ -174,7 +174,7 @@ Build in this order; each milestone proves one link before the next is added. Ti
   Done when Serial shows about 8 MB of PSRAM, and holding BOOT turns the LED on.
 - [x] **M2 · Audio reaches the laptop:** WebSocket streaming of the mic while BOOT is held.
   Done when the saved WAV plays back clearly on the laptop, at the right speed, with no gaps.
-- [ ] **M3 · Words:** Sarvam speech-to-text wired in.
+- [x] **M3 · Words:** Sarvam speech-to-text wired in.
   Done when the status page shows your sentence correctly for 4 of 5 test phrases, including a Hinglish one.
 - [x] **M4 · Claude, no tools:** transcript goes to Claude, reply shows on the page.
   Done when the LED goes slow blink, then double blink, and the reply appears.
