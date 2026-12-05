@@ -19,6 +19,10 @@ uv sync
 uv run uvicorn app:app --host 0.0.0.0 --port 8000 --no-access-log
 ```
 
+Claude runs through the Claude Code CLI on this laptop (its own login, no API key).
+To load your MCP, copy `mcp.example.json` to `mcp.json` and edit it.
+To test the Claude step alone: `uv run python app.py "Draft a post about Bézier curves"`.
+
 Open http://localhost:8000 for the status page. Recordings go to `backend/recordings/`.
 
 `--no-access-log` keeps the device token (it is in the WebSocket URL) out of the log.

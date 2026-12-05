@@ -11,7 +11,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
+import shutil
+import sys
+import tempfile
 import time
 import wave
 from collections import deque
@@ -37,6 +41,19 @@ HISTORY_SIZE = 20
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("locket")
+
+
+class _RedactToken(logging.Filter):
+    """Uvicorn logs WebSocket paths even with --no-access-log; hide the token."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.args:
+            record.args = tuple(re.sub(r"token=[^\s\"']+", "token=***", a) if isinstance(a, str) else a
+                                for a in record.args)
+        return True
+
+
+logging.getLogger("uvicorn.error").addFilter(_RedactToken())
 
 app = FastAPI()
 app.mount("/recordings", StaticFiles(directory=RECORDINGS), name="recordings")
@@ -78,6 +95,7 @@ class Hub:
         self.device: dict = {"online": False, "fw": None, "rssi": None, "since": None}
         self.history: deque[Turn] = deque(maxlen=HISTORY_SIZE)
         self.pages: set[WebSocket] = set()
+        self.locket: LocketSession | None = None  # the live locket connection
 
     def snapshot(self) -> dict:
         return {
@@ -109,12 +127,129 @@ hub = Hub()
 # --------------------------------------------------------------------- pipeline
 
 
-async def process_turn(t: Turn) -> None:
-    """Run the pipeline after the locket sends `end`.
+SYSTEM_PROMPT = """\
+You turn short spoken requests into drafts using the tools provided.
+The request was transcribed from speech, so ignore filler words and fix
+obvious mis-hearings.
+Always save the result as a draft; never publish.
+Reply in at most two sentences: what you made and where it is saved."""
 
-    M2: nothing to do beyond the saved WAV. M3 adds the final transcript,
-    M4/M5 add the Claude call.
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or "claude"
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "sonnet")
+CLAUDE_TIMEOUT = float(os.environ.get("CLAUDE_TIMEOUT", "25"))  # the locket gives up at 30 s
+MCP_CONFIG = BASE / "mcp.json"  # only these MCP servers are loaded; see mcp.example.json
+# Empty working folder, so Claude Code finds no project CLAUDE.md or settings.
+CLAUDE_CWD = Path(tempfile.mkdtemp(prefix="locket-claude-"))
+
+
+def claude_args() -> list[str]:
+    """Flags for a fast, locked-down headless Claude Code run.
+
+    No built-in tools (no shell, no file access). Only the MCP servers in
+    mcp.json are loaded, and only their tools are allowed. No user or project
+    settings, CLAUDE.md, or claude.ai connectors.
     """
+    servers: dict = {}
+    if MCP_CONFIG.exists():
+        servers = json.loads(MCP_CONFIG.read_text()).get("mcpServers", {})
+    args = [
+        CLAUDE_BIN, "-p",
+        "--model", CLAUDE_MODEL,
+        "--system-prompt", SYSTEM_PROMPT,
+        "--tools", "",
+        "--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": servers}),
+        "--setting-sources", "",
+        "--no-session-persistence",
+        "--output-format", "stream-json", "--verbose",
+    ]
+    if servers:
+        args += ["--allowedTools", ",".join(f"mcp__{name}" for name in servers)]
+    return args
+
+
+async def ask_claude(text: str) -> tuple[str, list[dict]]:
+    """Send one request to the local Claude Code. Returns (reply, tool calls)."""
+    env = dict(os.environ)
+    # Use the Claude Code login (subscription), never an API key, and do not
+    # look like a nested session if the backend was started from Claude Code.
+    for k in ("ANTHROPIC_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+        env.pop(k, None)
+    proc = await asyncio.create_subprocess_exec(
+        *claude_args(),
+        cwd=CLAUDE_CWD, env=env,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(text.encode()), CLAUDE_TIMEOUT)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError(f"Claude Code took longer than {CLAUDE_TIMEOUT:.0f} s")
+
+    tools: list[dict] = []
+    result: dict | None = None
+    for line in out.decode(errors="replace").splitlines():
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") == "assistant":
+            for c in ev.get("message", {}).get("content", []):
+                if c.get("type") == "tool_use":
+                    tools.append({"name": c.get("name"), "input": c.get("input")})
+        elif ev.get("type") == "result":
+            result = ev
+    if result is None:
+        raise RuntimeError(f"Claude Code failed: {err.decode(errors='replace').strip()[-300:] or proc.returncode}")
+    if result.get("is_error"):
+        raise RuntimeError(f"Claude Code error: {str(result.get('result') or result.get('subtype'))[:300]}")
+    return str(result.get("result", "")).strip(), tools
+
+
+SARVAM_API_KEY = os.environ.get("SARVAM_API_KEY", "")
+SARVAM_MODEL = os.environ.get("SARVAM_MODEL", "saaras:v4")
+SARVAM_LANGUAGE = os.environ.get("SARVAM_LANGUAGE", "en-IN")
+SARVAM_MODE = os.environ.get("SARVAM_MODE", "transcribe")
+MIN_AUDIO_SECONDS = 0.5
+
+
+def _transcribe_sync(wav: Path) -> str:
+    from sarvamai import SarvamAI
+
+    client = SarvamAI(api_subscription_key=SARVAM_API_KEY)
+    with open(wav, "rb") as f:
+        r = client.speech_to_text.transcribe(
+            file=f, model=SARVAM_MODEL, language_code=SARVAM_LANGUAGE, mode=SARVAM_MODE,
+        )
+    return (r.transcript or "").strip()
+
+
+async def transcribe(wav: Path) -> str:
+    """Speech to text with the Sarvam REST API, on the saved WAV of the turn."""
+    if not SARVAM_API_KEY:
+        raise RuntimeError("SARVAM_API_KEY is not set in backend/.env")
+    return await asyncio.to_thread(_transcribe_sync, wav)
+
+
+async def process_turn(t: Turn) -> None:
+    """Run the pipeline after the locket sends `end`: Sarvam, then Claude Code."""
+    if t.audio_seconds < MIN_AUDIO_SECONDS:
+        raise RuntimeError(f"recording too short ({t.audio_seconds:.1f} s)")
+
+    t0 = time.monotonic()
+    t.transcript = await transcribe(RECORDINGS / t.wav_name)
+    t.timings["stt"] = round(time.monotonic() - t0, 3)
+    log.info("turn %s: transcript %r", t.turn, t.transcript)
+    await hub.push_turn(t)
+    if not t.transcript:
+        raise RuntimeError("no speech heard")
+
+    t0 = time.monotonic()
+    t.reply, t.tools = await ask_claude(t.transcript)
+    t.timings["claude"] = round(time.monotonic() - t0, 3)
+    log.info("turn %s: reply %r, %d tool calls", t.turn, t.reply, len(t.tools))
     t.timings["total"] = round(time.monotonic() - t.ended_at, 3) if t.ended_at else 0.0
 
 
@@ -237,6 +372,12 @@ async def locket_socket(ws: WebSocket, token: str = "") -> None:
         return
     await ws.accept()
     session = LocketSession(ws)
+    old, hub.locket = hub.locket, session
+    if old:  # the locket reconnected before the old socket timed out
+        try:
+            await old.ws.close()
+        except Exception:
+            pass
     hub.device.update(online=True, since=time.time())
     log.info("locket connected from %s", ws.client)
     await hub.push_device()
@@ -253,9 +394,13 @@ async def locket_socket(ws: WebSocket, token: str = "") -> None:
         pass
     finally:
         await session.cleanup()
-        hub.device.update(online=False)
-        log.info("locket disconnected")
-        await hub.push_device()
+        if hub.locket is session:
+            hub.locket = None
+            hub.device.update(online=False)
+            log.info("locket disconnected")
+            await hub.push_device()
+        else:
+            log.info("old locket socket closed")
 
 
 # --------------------------------------------------------------------- status page
@@ -278,3 +423,24 @@ async def ui_socket(ws: WebSocket) -> None:
         pass
     finally:
         hub.pages.discard(ws)
+
+
+# --------------------------------------------------------------------- manual test
+
+if __name__ == "__main__":
+    # Test the Claude step without the locket or speech-to-text:
+    #   uv run python app.py "Draft a post about Bezier curves with an ASCII header"
+    #   uv run python app.py recordings/<file>.wav    (Sarvam, then Claude)
+    async def _main() -> None:
+        t0 = time.monotonic()
+        text = " ".join(sys.argv[1:]) or "Say hello in five words."
+        if text.endswith(".wav"):
+            text = await transcribe(Path(text))
+            print(f"transcript ({time.monotonic() - t0:.1f} s):", text)
+        reply, tools = await ask_claude(text)
+        for tool in tools:
+            print("tool:", tool["name"], json.dumps(tool["input"])[:200])
+        print("reply:", reply)
+        print(f"took {time.monotonic() - t0:.1f} s")
+
+    asyncio.run(_main())

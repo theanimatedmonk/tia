@@ -25,18 +25,18 @@ The backend holds every key and runs the whole pipeline.
 ```
  ┌──────────────┐   audio    ┌──────────────────────┐   audio     ┌──────────────────┐
  │   Locket     │ ─────────► │       Backend        │ ──────────► │   Sarvam STT     │
- │ XIAO S3 Sense│ ◄───────── │ FastAPI on laptop    │ ◄────────── │ saaras:v3-realtime│
+ │ XIAO S3 Sense│ ◄───────── │ FastAPI on laptop    │ ◄────────── │ saaras:v4 (REST) │
  └──────────────┘ LED state  └──────────────────────┘ transcript  └──────────────────┘
                                │               │
                   live updates │               │ request
                                ▼               ▼
                  ┌──────────────────┐   ┌──────────────┐  MCP tools  ┌──────────────────────┐
-                 │   Status page    │   │  Claude API  │ ──────────► │      Blog MCP        │
+                 │   Status page    │   │ Claude Code  │ ──────────► │      Blog MCP        │
                  │ browser on laptop│   │  Sonnet 5.5  │             │ drafts, ASCII, pixel │
                  └──────────────────┘   └──────────────┘             └──────────────────────┘
 ```
 
-The locket only sends audio and shows LED states; the backend talks to Sarvam, Claude and the status page, and Claude reaches your blog MCP through the connector.
+The locket only sends audio and shows LED states; the backend talks to Sarvam, Claude and the status page, and Claude Code (the CLI on the laptop) reaches your blog MCP.
 
 ## Hardware
 
@@ -118,13 +118,13 @@ A Python FastAPI app on your laptop, reachable through a Cloudflare Tunnel or ng
 
 **Per turn**
 
-1. On `start`, open a Sarvam realtime speech-to-text WebSocket (`saaras:v3-realtime`, `en-IN`, `linear16` at 16 kHz) and forward each audio chunk as it arrives. Also save the turn to `recordings/<turn>.wav` for debugging.
-2. Push partial transcripts to the status page as they come in.
-3. On `end`, flush Sarvam, take the final transcript, and send `working` to the locket.
-4. Call the Claude Messages API with the transcript, the system prompt below, and your blog MCP attached through the MCP connector.
+1. On `start`, save the audio of the turn to `recordings/<turn>.wav`.
+2. On `end`, send `working` to the locket.
+3. Send the WAV to the Sarvam speech-to-text REST API (`saaras:v4`, `en-IN`, mode `transcribe`) and show the transcript on the status page. A turn is at most 30 s, so the REST API is sufficient; a realtime stream can come later.
+4. Run the local Claude Code CLI in headless mode (`claude -p`) with the transcript, the system prompt below, and only your blog MCP loaded. It uses the Claude Code login on the laptop, so there is no Anthropic API key.
 5. When Claude finishes, send `done` to the locket and post Claude's reply, the tools it called, and any draft link to the status page. On any failure, send `error`.
 
-**Model:** Claude Sonnet 5.5 (`claude-sonnet-5-5`). Without a voice reply, speed matters less than writing quality, and the job is writing drafts. Switch to Haiku 5.5 later if it feels slow.
+**Model:** Claude Sonnet 5.5 (`--model sonnet`). Without a voice reply, speed matters less than writing quality, and the job is writing drafts. Switch to Haiku 5.5 later if it feels slow.
 
 **System prompt (starting point)**
 
@@ -136,18 +136,17 @@ Always save the result as a draft; never publish.
 Reply in at most two sentences: what you made and where it is saved.
 ```
 
-**Your MCP:** the connector only reaches servers exposed over public HTTP (Streamable HTTP or SSE). Run the blog MCP behind the same tunnel. If it only speaks STDIO, the backend runs its own MCP client and passes the tools to Claude as ordinary tool definitions instead.
+**Claude Code flags (for speed and safety):** `--system-prompt` (short, replaces the default), `--tools ""` (no shell or file tools), `--strict-mcp-config --mcp-config` with only the blog MCP, `--allowedTools mcp__<name>`, `--setting-sources ""`, `--no-session-persistence`, and an empty working folder, so no CLAUDE.md, settings or claude.ai connectors load. A call with no tools takes about 2.5 s. The backend kills the call after 25 s, before the locket's 30 s limit.
 
-**Google sign-in:** the backend does a one-time Google OAuth flow, stores the refresh token in `.env`, and passes a fresh access token to the connector as `authorization_token` on every call.
+**Your MCP:** listed in `backend/mcp.json` (see `mcp.example.json`). Claude Code supports HTTP, SSE and STDIO servers, so the MCP can stay local.
+
+**Sign-in:** Claude Code handles the MCP's OAuth. If the MCP needs a sign-in, do it one time in an interactive Claude Code session.
 
 **Config (`.env`, never committed)**
 
 | Variable | Holds |
 |---|---|
-| `ANTHROPIC_API_KEY` | Claude API key |
 | `SARVAM_API_KEY` | Sarvam subscription key |
-| `MCP_URL` | Public URL of the blog MCP |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | Google OAuth for the MCP |
 | `DEVICE_TOKEN` | Shared secret the locket sends when connecting |
 
 ## Status page
@@ -155,7 +154,7 @@ Reply in at most two sentences: what you made and where it is saved.
 With no speaker, the words come back on a single page the backend serves at `/` and updates live over a second WebSocket. Keep it open on the laptop while testing.
 
 - **Connection:** whether the locket is online, its firmware version, and Wi-Fi signal strength
-- **Live transcript:** partial words while you speak, then the final transcript
+- **Transcript:** the final transcript of each turn
 - **Claude:** its reply, each MCP tool it called, and how long each step took (speech-to-text, Claude, total)
 - **Result:** a link to the new draft, plus a preview of any ASCII or pixel art
 - **History:** the last 20 turns, newest first, each with a play button for its saved WAV
@@ -164,15 +163,15 @@ With no speaker, the words come back on a single page the backend serves at `/` 
 
 Build in this order; each milestone proves one link before the next is added. Tick them off as you go.
 
-- [ ] **M1 · Board alive:** PlatformIO project builds and flashes.
+- [x] **M1 · Board alive:** PlatformIO project builds and flashes.
   Done when Serial shows about 8 MB of PSRAM, and holding BOOT turns the LED on.
-- [ ] **M2 · Audio reaches the laptop:** WebSocket streaming of the mic while BOOT is held.
+- [x] **M2 · Audio reaches the laptop:** WebSocket streaming of the mic while BOOT is held.
   Done when the saved WAV plays back clearly on the laptop, at the right speed, with no gaps.
 - [ ] **M3 · Words:** Sarvam speech-to-text wired in.
   Done when the status page shows your sentence correctly for 4 of 5 test phrases, including a Hinglish one.
-- [ ] **M4 · Claude, no tools:** transcript goes to Claude, reply shows on the page.
+- [x] **M4 · Claude, no tools:** transcript goes to Claude, reply shows on the page.
   Done when the LED goes slow blink, then double blink, and the reply appears.
-- [ ] **M5 · Your MCP:** blog MCP attached through the connector, with Google auth.
+- [ ] **M5 · Your MCP:** blog MCP loaded into Claude Code through `mcp.json`.
   Done when "Draft a post about Bézier curves with an ASCII header" creates a draft you can open, in under 10 s from button release.
 - [ ] **M6 · Sturdy:** reconnects, error states, 30 s cap.
   Done when pulling the Wi-Fi or killing the backend mid-turn gives the error blink, and the locket recovers on its own.
@@ -183,7 +182,6 @@ Build in this order; each milestone proves one link before the next is added. Ti
 
 **Open questions**
 
-- Does the blog MCP already run over HTTP, or only STDIO? This decides whether the backend uses the connector or its own MCP client.
-- Does the MCP's Google auth accept a bearer access token, or does it need its own sign-in flow?
+- How does the blog MCP run (HTTP URL or STDIO command), and how does it sign in?
 - Does the MCP return a link to the draft it creates? If not, the status page shows the tool's raw result instead.
 - Laptop-only for now, or a small cloud host so the locket works away from your desk?

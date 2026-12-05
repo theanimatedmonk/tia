@@ -330,6 +330,23 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
+
+  // Diagnostics: is the SSID visible on 2.4 GHz, and why does a connect fail?
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    uint8_t r = info.wifi_sta_disconnected.reason;
+    Serial.printf("Wi-Fi: disconnected, reason %u (%s)\n", r, WiFi.disconnectReasonName((wifi_err_reason_t)r));
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  int found = WiFi.scanNetworks();
+  bool seen = false;
+  for (int i = 0; i < found; i++) {
+    if (WiFi.SSID(i) == WIFI_SSID) {
+      seen = true;
+      Serial.printf("Wi-Fi scan: %s on channel %d, RSSI %d, auth %d\n", WIFI_SSID, WiFi.channel(i), WiFi.RSSI(i), WiFi.encryptionType(i));
+    }
+  }
+  if (!seen) Serial.printf("Wi-Fi scan: %s NOT seen on 2.4 GHz (%d networks found)\n", WIFI_SSID, found);
+  WiFi.scanDelete();
+
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.printf("Wi-Fi: connecting to %s\n", WIFI_SSID);
 
@@ -355,6 +372,18 @@ void loop() {
     else if (lastWifi == WL_CONNECTED)
       Serial.println("Wi-Fi: lost");
     lastWifi = w;
+  }
+  // The core stops auto-reconnect after some failures (for example AUTH_FAIL),
+  // so start a new attempt every 20 s while not connected. A shorter interval
+  // cuts off attempts that are still in progress.
+  static uint32_t lastWifiTry = 0;
+  if (w != WL_CONNECTED && millis() - lastWifiTry > 20000) {
+    lastWifiTry = millis();
+    if (w != WL_IDLE_STATUS) {
+      Serial.println("Wi-Fi: retry");
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
   }
 
   ws.loop();
