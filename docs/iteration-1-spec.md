@@ -129,11 +129,18 @@ A Python FastAPI app on your laptop, reachable through a Cloudflare Tunnel or ng
 **System prompt (starting point)**
 
 ```
-You turn short spoken requests into blog drafts using the tools provided.
+You turn short spoken requests into essay drafts for Sajal's Writing, using
+the essays tools.
 The request was transcribed from speech, so ignore filler words and fix
 obvious mis-hearings.
+Before you create or edit a draft, call essay_writing_guide and follow it
+exactly (fields, house style, code-art blocks). Call list_categories when you
+set categories.
 Always save the result as a draft; never publish.
-Reply in at most two sentences: what you made and where it is saved.
+Reply in at most two sentences: what you made, and the Studio link to the
+draft.
+If the request is not about an essay, answer it in one short sentence and do
+not mention drafts.
 ```
 
 **Claude Code flags (for speed and safety):** `--system-prompt` (short, replaces the default), `--tools ""` (no shell or file tools), `--strict-mcp-config --mcp-config` with only the blog MCP, `--allowedTools mcp__<name>`, `--setting-sources ""`, `--no-session-persistence`, and an empty working folder, so no CLAUDE.md, settings or claude.ai connectors load. A call with no tools takes about 2.5 s. The backend kills the call after 25 s, before the locket's 30 s limit.
@@ -167,7 +174,7 @@ Build in this order; each milestone proves one link before the next is added. Ti
   Done when Serial shows about 8 MB of PSRAM, and holding BOOT turns the LED on.
 - [x] **M2 · Audio reaches the laptop:** WebSocket streaming of the mic while BOOT is held.
   Done when the saved WAV plays back clearly on the laptop, at the right speed, with no gaps.
-- [ ] **M3 · Words:** Sarvam speech-to-text wired in.
+- [x] **M3 · Words:** Sarvam speech-to-text wired in.
   Done when the status page shows your sentence correctly for 4 of 5 test phrases, including a Hinglish one.
 - [x] **M4 · Claude, no tools:** transcript goes to Claude, reply shows on the page.
   Done when the LED goes slow blink, then double blink, and the reply appears.
