@@ -1,8 +1,9 @@
 {
   "mcpServers": {
-    "studio": {
-      "type": "http",
-      "url": "https://your-studio-mcp.example.com/mcp"
+    "essays": {
+      "type": "stdio",
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/portfolio/studio/tools/essays-mcp/server.mjs"]
     }
   }
 }
