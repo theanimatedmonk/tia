@@ -8,6 +8,7 @@ turns on the status page. Speech-to-text (M3) and Claude (M4, M5) plug into
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -17,6 +18,8 @@ import shutil
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import wave
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -24,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -138,12 +141,15 @@ set categories.
 Always save the result as a draft; never publish.
 Reply in at most two sentences: what you made, and the Studio link to the
 draft.
-If the request is not about an essay, answer it in one short sentence and do
-not mention drafts."""
+Any request to write something (an essay, post, note, letter or email, also
+one for a named person) is an essay draft; you cannot send anything, so write
+it as a draft addressed to that person.
+If the request does not ask you to write or edit anything, answer it in one
+short sentence and do not mention drafts."""
 
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or "claude"
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "sonnet")
-CLAUDE_TIMEOUT = float(os.environ.get("CLAUDE_TIMEOUT", "25"))  # the locket gives up at 30 s
+CLAUDE_TIMEOUT = float(os.environ.get("CLAUDE_TIMEOUT", "90"))  # the locket gives up at 100 s
 MCP_CONFIG = BASE / "mcp.json"  # only these MCP servers are loaded; see mcp.example.json
 # Empty working folder, so Claude Code finds no project CLAUDE.md or settings.
 CLAUDE_CWD = Path(tempfile.mkdtemp(prefix="locket-claude-"))
@@ -215,6 +221,81 @@ async def ask_claude(text: str) -> tuple[str, list[dict]]:
     return str(result.get("result", "")).strip(), tools
 
 
+# LOCKET_MODE picks where a turn goes:
+#   claude     Sarvam speech-to-text, then the local Claude Code (default).
+#   tia        Sarvam speech-to-text, then POST /aai/chat on Titan staging.
+#   tia-voice  The WAV goes to POST /aai/voice/chat on Titan staging, which does speech-to-text itself.
+# In both Tia modes the conversation shows in the Tia panel of the web client. See docs/voice-chat-api-spec.md.
+LOCKET_MODE = os.environ.get("LOCKET_MODE", "claude")
+TIA_API = os.environ.get("TIA_API", "https://flockmail-backend.flock-staging.com").rstrip("/")
+TIA_SESSION_TOKEN = os.environ.get("TIA_SESSION_TOKEN", "")
+TIA_LOCALE = os.environ.get("TIA_LOCALE", "en")
+TIA_TIMEZONE = os.environ.get("TIA_TIMEZONE", "Asia/Kolkata")
+TIA_TIMEOUT = float(os.environ.get("TIA_TIMEOUT", "90"))  # the locket gives up at 100 s
+TIA_POLL_SECONDS = 1.5
+TIA_FAILED_MARKER = "FAILED"  # text of an assistant message for a turn the server could not finish
+
+
+def _tia_post(path: str, body: dict, timeout: float = 20) -> dict:
+    """POST to a Tia API with the session of the staging account. Never logs the token."""
+    req = urllib.request.Request(
+        TIA_API + path, data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json", "X-A1": f"1;{TIA_SESSION_TOKEN}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:200]
+        raise RuntimeError(f"Tia {path} returned HTTP {e.code}: {detail}") from None
+
+
+def _tia_client_context() -> dict:
+    return {"locale": TIA_LOCALE, "timezone": TIA_TIMEZONE}
+
+
+def _check_tia_token() -> None:
+    if not TIA_SESSION_TOKEN:
+        raise RuntimeError("TIA_SESSION_TOKEN is not set in backend/.env")
+
+
+async def ask_tia(text: str) -> tuple[str, list[dict]]:
+    """Start a turn with a transcript in a new Tia conversation, then wait for the answer."""
+    _check_tia_token()
+    started = await asyncio.to_thread(_tia_post, "/aai/chat",
+                                      {"text": text, "clientContext": _tia_client_context()})
+    return await wait_for_tia_reply(started["conversationId"], started["userMessageId"])
+
+
+async def start_tia_voice(wav: Path) -> tuple[str, int, int]:
+    """Send the WAV to POST /aai/voice/chat. The server converts it to text and starts the turn in a new
+    conversation. Returns (transcript, conversation id, user message id)."""
+    _check_tia_token()
+    body = {"audio": base64.b64encode(wav.read_bytes()).decode(), "audioFormat": "wav",
+            "clientContext": _tia_client_context()}
+    started = await asyncio.to_thread(_tia_post, "/aai/voice/chat", body, 40)
+    return (started.get("transcript") or "").strip(), started["conversationId"], started["userMessageId"]
+
+
+async def wait_for_tia_reply(conversation_id: int, cursor: int) -> tuple[str, list[dict]]:
+    """Poll /aai/conversation/sync until the turn is no longer running. Returns (reply, tools)."""
+    log.info("tia: conversation %s, message %s", conversation_id, cursor)
+    deadline = time.monotonic() + TIA_TIMEOUT
+    while time.monotonic() < deadline:
+        await asyncio.sleep(TIA_POLL_SECONDS)
+        sync = await asyncio.to_thread(_tia_post, "/aai/conversation/sync",
+                                       {"conversationId": conversation_id, "lastMsgId": cursor})
+        if sync.get("status") == "Running":
+            continue
+        replies = [m for m in sync.get("messages") or [] if m.get("chatRole") == "Assistant"]
+        reply = ((replies[-1].get("content") or {}).get("text") or "").strip() if replies else ""
+        if reply == TIA_FAILED_MARKER:
+            raise RuntimeError("Tia could not finish this message")
+        tools = [{"name": key} for key in sync.get("toolLabelKeys") or []]
+        return reply, tools
+    raise RuntimeError(f"Tia took longer than {TIA_TIMEOUT:.0f} s; the answer can still come in the Tia panel")
+
+
 SARVAM_API_KEY = os.environ.get("SARVAM_API_KEY", "")
 SARVAM_MODEL = os.environ.get("SARVAM_MODEL", "saaras:v4")
 SARVAM_LANGUAGE = os.environ.get("SARVAM_LANGUAGE", "en-IN")
@@ -240,10 +321,32 @@ async def transcribe(wav: Path) -> str:
     return await asyncio.to_thread(_transcribe_sync, wav)
 
 
-async def process_turn(t: Turn) -> None:
-    """Run the pipeline after the locket sends `end`: Sarvam, then Claude Code."""
+# Spoken Wi-Fi commands, for example "switch to mobile" or "office wifi pe switch karo".
+# Only short requests count, so an essay about "switching home" goes to Claude.
+WIFI_ALIASES = {"mobile": "mobile", "hotspot": "mobile", "phone": "mobile",
+                "home": "home", "office": "office", "auto": "auto", "automatic": "auto"}
+WIFI_VERB = re.compile(r"\b(switch|connect)|\bwi[- ]?fi\b|\bnetwork\b", re.I)
+WIFI_NAME = re.compile(r"\b(" + "|".join(WIFI_ALIASES) + r")\b", re.I)
+
+
+def wifi_command(text: str) -> str | None:
+    """Return the network name if the transcript is a Wi-Fi switch command."""
+    if len(text.split()) > 12 or not WIFI_VERB.search(text):
+        return None
+    m = WIFI_NAME.search(text)
+    return WIFI_ALIASES[m.group(1).lower()] if m else None
+
+
+async def process_turn(t: Turn) -> str | None:
+    """Run the pipeline after the locket sends `end`: Sarvam, then Claude Code.
+
+    Returns a network name when the turn is a Wi-Fi switch command.
+    """
     if t.audio_seconds < MIN_AUDIO_SECONDS:
         raise RuntimeError(f"recording too short ({t.audio_seconds:.1f} s)")
+
+    if LOCKET_MODE == "tia-voice":
+        return await process_tia_voice_turn(t)
 
     t0 = time.monotonic()
     t.transcript = await transcribe(RECORDINGS / t.wav_name)
@@ -253,14 +356,46 @@ async def process_turn(t: Turn) -> None:
     if not t.transcript:
         raise RuntimeError("no speech heard")
 
+    net = wifi_command(t.transcript)
+    if net:
+        t.reply = f"Switching the locket to {net} Wi-Fi."
+        log.info("turn %s: wifi command -> %s", t.turn, net)
+        return net
+
     t0 = time.monotonic()
-    t.reply, t.tools = await ask_claude(t.transcript)
-    t.timings["claude"] = round(time.monotonic() - t0, 3)
+    if LOCKET_MODE.startswith("tia"):
+        t.reply, t.tools = await ask_tia(t.transcript)
+        t.timings["tia"] = round(time.monotonic() - t0, 3)
+    else:
+        t.reply, t.tools = await ask_claude(t.transcript)
+        t.timings["claude"] = round(time.monotonic() - t0, 3)
     log.info("turn %s: reply %r, %d tool calls", t.turn, t.reply, len(t.tools))
     t.timings["total"] = round(time.monotonic() - t.ended_at, 3) if t.ended_at else 0.0
+    return None
+
+
+async def process_tia_voice_turn(t: Turn) -> None:
+    """tia-voice mode: the server does speech-to-text. Spoken Wi-Fi commands do not work in this mode,
+    because the server has already started the Tia turn when the transcript comes back."""
+    t0 = time.monotonic()
+    t.transcript, conversation_id, cursor = await start_tia_voice(RECORDINGS / t.wav_name)
+    t.timings["stt"] = round(time.monotonic() - t0, 3)
+    log.info("turn %s: transcript %r", t.turn, t.transcript)
+    await hub.push_turn(t)
+
+    t0 = time.monotonic()
+    t.reply, t.tools = await wait_for_tia_reply(conversation_id, cursor)
+    t.timings["tia"] = round(time.monotonic() - t0, 3)
+    log.info("turn %s: reply %r, %d tool calls", t.turn, t.reply, len(t.tools))
+    t.timings["total"] = round(time.monotonic() - t.ended_at, 3) if t.ended_at else 0.0
+    return None
 
 
 # --------------------------------------------------------------------- locket socket
+
+
+def net_info(msg: dict) -> dict:
+    return {k: msg.get(k) for k in ("rssi", "net", "prefer", "nets")}
 
 
 class LocketSession:
@@ -278,6 +413,11 @@ class LocketSession:
             await self.ws.send_text(json.dumps(payload))
         except Exception:
             log.warning("could not send %s for turn %s: locket gone", state, turn)
+
+    async def send_wifi(self, net: str) -> None:
+        # The locket reconnects at once, so this socket closes soon after.
+        await self.ws.send_text(json.dumps({"type": "wifi", "use": net}))
+        log.info("sent wifi switch to %s", net)
 
     def close_wav(self) -> None:
         if self.wav:
@@ -332,9 +472,11 @@ class LocketSession:
 
     async def finish(self, t: Turn) -> None:
         try:
-            await process_turn(t)
+            net = await process_turn(t)
             t.status = "done"
             await self.send_state(t.turn, "done")
+            if net:
+                await self.send_wifi(net)
         except Exception as e:  # any failure becomes an error blink
             log.exception("turn %s failed", t.turn)
             t.status = "error"
@@ -350,11 +492,11 @@ class LocketSession:
             return
         kind = msg.get("type")
         if kind == "hello":
-            hub.device.update(fw=msg.get("fw"), rssi=msg.get("rssi"))
-            log.info("locket hello: fw %s, rssi %s", msg.get("fw"), msg.get("rssi"))
+            hub.device.update(fw=msg.get("fw"), **net_info(msg))
+            log.info("locket hello: fw %s, net %s, rssi %s", msg.get("fw"), msg.get("net"), msg.get("rssi"))
             await hub.push_device()
         elif kind == "status":
-            hub.device["rssi"] = msg.get("rssi")
+            hub.device.update(net_info(msg))
             await hub.push_device()
         elif kind == "start":
             await self.on_start(int(msg.get("turn", 0)))
@@ -418,6 +560,19 @@ async def index() -> FileResponse:
     return FileResponse(BASE / "static" / "index.html")
 
 
+@app.post("/wifi")
+async def switch_wifi(body: dict) -> dict:
+    """Tell the locket which Wi-Fi to prefer: {"use": "home" | "mobile" | "office" | "auto"}."""
+    if not hub.locket:
+        raise HTTPException(409, "locket is offline")
+    net = str(body.get("use", "")).lower()
+    known = (hub.device.get("nets") or "").replace(" ", "").split(",") + ["auto"]
+    if net not in known:
+        raise HTTPException(400, f"unknown network {net!r}; known: {', '.join(known)}")
+    await hub.locket.send_wifi(net)
+    return {"ok": True, "use": net}
+
+
 @app.websocket("/ui")
 async def ui_socket(ws: WebSocket) -> None:
     await ws.accept()
@@ -441,10 +596,18 @@ if __name__ == "__main__":
     async def _main() -> None:
         t0 = time.monotonic()
         text = " ".join(sys.argv[1:]) or "Say hello in five words."
+        if text.endswith(".wav") and LOCKET_MODE == "tia-voice":
+            transcript, conversation_id, cursor = await start_tia_voice(Path(text))
+            print(f"transcript ({time.monotonic() - t0:.1f} s):", transcript)
+            reply, tools = await wait_for_tia_reply(conversation_id, cursor)
+            print("tools:", [tool["name"] for tool in tools])
+            print("reply:", reply)
+            print(f"took {time.monotonic() - t0:.1f} s")
+            return
         if text.endswith(".wav"):
             text = await transcribe(Path(text))
             print(f"transcript ({time.monotonic() - t0:.1f} s):", text)
-        reply, tools = await ask_claude(text)
+        reply, tools = await (ask_tia(text) if LOCKET_MODE.startswith("tia") else ask_claude(text))
         for tool in tools:
             print("tool:", tool["name"], json.dumps(tool["input"])[:200])
         print("reply:", reply)
