@@ -2,6 +2,9 @@
 //
 // Thin client: while BOOT is held, record the PDM mic and stream 100 ms PCM
 // chunks to the backend over a WebSocket. The LED shows the turn state.
+//
+// With TIA_DIRECT 1 in secrets.h there is no laptop backend: after the press,
+// the locket sends the recording to Tia on Titan staging itself (see tia.h).
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -11,11 +14,18 @@
 
 #include <atomic>
 
+#include "net.h"
+#include "portal.h"
 #include "secrets.h"
+#include "tia.h"
+
+#ifndef TIA_DIRECT
+#define TIA_DIRECT 0
+#endif
 
 // ---------------------------------------------------------------- constants
 
-static constexpr const char *FW_VERSION = "0.1.0";
+static constexpr const char *FW_VERSION = "0.3.0";
 
 static constexpr int PIN_MIC_CLK = 42;
 static constexpr int PIN_MIC_DATA = 41;
@@ -29,7 +39,7 @@ static constexpr size_t MAX_CHUNKS = 300;         // 30 s cap
 
 static constexpr uint32_t MIN_PRESS_MS = 300;     // shorter presses are taps
 static constexpr uint32_t DEBOUNCE_MS = 30;
-static constexpr uint32_t WORKING_TIMEOUT_MS = 30000;
+static constexpr uint32_t WORKING_TIMEOUT_MS = 100000;
 static constexpr uint32_t ERROR_BLINK_MS = 2000;
 static constexpr uint32_t OFFLINE_PERIOD_MS = 5000;  // rapid blink 2 s of every 5 s
 static constexpr uint32_t STATUS_PERIOD_MS = 10000;  // RSSI report
@@ -74,6 +84,7 @@ static uint32_t pressStart = 0;
 static bool waitForRelease = false;  // after the 30 s cap, ignore until released
 
 static uint32_t lastStatusSent = 0;
+static bool wsStarted = false;      // ws.begin() runs after the backend address is known
 
 // ---------------------------------------------------------------- helpers
 
@@ -87,7 +98,10 @@ static void enterState(State s, const char *why = nullptr) {
   stateSince = millis();
 }
 
-static bool online() { return WiFi.status() == WL_CONNECTED && ws.isConnected(); }
+// In TIA_DIRECT mode the locket talks to Tia over HTTPS, so Wi-Fi is enough.
+static bool backendConnected() { return TIA_DIRECT || ws.isConnected(); }
+
+static bool online() { return WiFi.status() == WL_CONNECTED && backendConnected(); }
 
 static void sendJson(JsonDocument &doc) {
   String out;
@@ -102,10 +116,17 @@ static void sendControl(const char *type) {
   sendJson(doc);
 }
 
+static void addNetInfo(JsonDocument &doc) {
+  doc["rssi"] = WiFi.RSSI();
+  doc["net"] = net::current();
+  doc["prefer"] = net::preferred();
+  doc["nets"] = net::names();
+}
+
 static void sendStatus() {
   JsonDocument doc;
   doc["type"] = "status";
-  doc["rssi"] = WiFi.RSSI();
+  addNetInfo(doc);
   sendJson(doc);
 }
 
@@ -170,6 +191,11 @@ static void onBackendMessage(const char *payload, size_t len) {
     return;
   }
   const char *type = doc["type"] | "";
+  if (strcmp(type, "wifi") == 0) {
+    const char *use = doc["use"] | "";
+    if (!net::use(use)) Serial.printf("backend: unknown network '%s'\n", use);
+    return;
+  }
   if (strcmp(type, "state") != 0) return;
 
   // Ignore late messages from an earlier turn.
@@ -196,7 +222,7 @@ static void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
       JsonDocument doc;
       doc["type"] = "hello";
       doc["fw"] = FW_VERSION;
-      doc["rssi"] = WiFi.RSSI();
+      addNetInfo(doc);
       sendJson(doc);
       lastStatusSent = millis();
       break;
@@ -248,8 +274,29 @@ static void endTurn(const char *why) {
   uint32_t held = millis() - pressStart;
 
   if (held < MIN_PRESS_MS) {
+    // Three taps in 2 s start setup mode.
+    static uint32_t taps[3] = {0, 0, 0};
+    taps[0] = taps[1];
+    taps[1] = taps[2];
+    taps[2] = millis();
+    if (taps[0] && taps[2] - taps[0] < 2000) {
+      taps[0] = taps[1] = taps[2] = 0;
+      Serial.println("three taps: setup mode");
+      portal::start();
+    }
     Serial.printf("tap of %lu ms ignored\n", (unsigned long)held);
     enterState(online() ? State::Idle : State::Offline, "tap");
+    return;
+  }
+  if (TIA_DIRECT) {
+    if (turnLocal || WiFi.status() != WL_CONNECTED) {
+      enterState(State::Error, "no Wi-Fi");
+    } else if (!tia::start(audioBuf, chunksWritten.load() * CHUNK_BYTES, turn)) {
+      enterState(State::Error, "previous Tia turn still running");
+    } else {
+      Serial.printf("recorded %lu chunks (%.1f s)\n", (unsigned long)chunksWritten.load(), chunksWritten.load() / 10.0f);
+      enterState(State::Working, why);
+    }
     return;
   }
   if (turnLocal || !startSent || !ws.isConnected()) {
@@ -264,6 +311,14 @@ static void endTurn(const char *why) {
 
 static void updateListening() {
   if (turnLocal) return;
+
+  if (TIA_DIRECT) {  // nothing is streamed; the whole recording goes out at the end
+    if (chunksWritten.load() >= MAX_CHUNKS) {
+      waitForRelease = true;
+      endTurn("30 s cap");
+    }
+    return;
+  }
 
   if (!ws.isConnected()) {
     stopRecording();
@@ -285,6 +340,13 @@ static void updateListening() {
 // ---------------------------------------------------------------- LED
 
 static void updateLed() {
+  // Setup mode with no Wi-Fi: two short blinks every 1.5 s.
+  if (portal::active() && WiFi.status() != WL_CONNECTED &&
+      (state == State::Offline || state == State::Idle)) {
+    uint32_t p = millis() % 1500;
+    setLed(p < 100 || (p >= 250 && p < 350));
+    return;
+  }
   uint32_t t = millis() - stateSince;
   switch (state) {
     case State::Idle: setLed(false); break;
@@ -297,6 +359,68 @@ static void updateLed() {
       setLed(p < ERROR_BLINK_MS && (p / 50) % 2 == 0);
       break;
     }
+  }
+}
+
+// ---------------------------------------------------------------- backend and serial
+
+// Start the WebSocket when the backend address is known or changes. If the
+// backend does not answer for 20 s, ask net to look up the address again.
+static void connectBackend() {
+  if (TIA_DIRECT) return;
+  String host;
+  if (net::takeBackendChange(host)) {
+    if (wsStarted) ws.disconnect();
+    String path = String("/locket?token=") + DEVICE_TOKEN;
+#if BACKEND_USE_SSL
+    ws.beginSSL(host.c_str(), BACKEND_PORT, path.c_str());
+#else
+    ws.begin(host.c_str(), BACKEND_PORT, path.c_str());
+#endif
+    ws.onEvent(onWsEvent);
+    ws.setReconnectInterval(2000);
+    ws.enableHeartbeat(15000, 3000, 2);
+    wsStarted = true;
+    Serial.printf("ws: connecting to %s:%d\n", host.c_str(), BACKEND_PORT);
+  }
+
+  static uint32_t downSince = 0;
+  if (ws.isConnected() || WiFi.status() != WL_CONNECTED) {
+    downSince = millis();
+  } else if (millis() - downSince > 20000) {
+    downSince = millis();
+    net::backendUnreachable();
+  }
+}
+
+// USB serial commands, for use when the backend cannot be reached:
+//   wifi            show the networks and the preference
+//   wifi <name>     prefer a network (home, mobile, office, ...) or auto
+//   setup           start setup mode (the "Tia-Setup-XXXX" Wi-Fi and page)
+//   setup stop      stop setup mode
+static void readSerialCommand() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') {
+      if (line.length() < 64) line += c;
+      continue;
+    }
+    line.trim();
+    if (line == "wifi") {
+      Serial.printf("Wi-Fi: on '%s', prefer %s, networks %s\n", net::current(), net::preferred(), net::names().c_str());
+    } else if (line.startsWith("wifi ")) {
+      String name = line.substring(5);
+      name.trim();
+      if (!net::use(name.c_str())) Serial.printf("unknown network '%s'. Known: %s, auto\n", name.c_str(), net::names().c_str());
+    } else if (line == "setup") {
+      portal::start();
+    } else if (line == "setup stop") {
+      portal::stop();
+    } else if (line.length()) {
+      Serial.printf("unknown command '%s'. Use: wifi, wifi <name>, setup, setup stop\n", line.c_str());
+    }
+    line = "";
   }
 }
 
@@ -327,66 +451,20 @@ void setup() {
   }
   xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 5, nullptr, 1);
 
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.setAutoReconnect(true);
-
-  // Diagnostics: is the SSID visible on 2.4 GHz, and why does a connect fail?
-  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
-    uint8_t r = info.wifi_sta_disconnected.reason;
-    Serial.printf("Wi-Fi: disconnected, reason %u (%s)\n", r, WiFi.disconnectReasonName((wifi_err_reason_t)r));
-  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-  int found = WiFi.scanNetworks();
-  bool seen = false;
-  for (int i = 0; i < found; i++) {
-    if (WiFi.SSID(i) == WIFI_SSID) {
-      seen = true;
-      Serial.printf("Wi-Fi scan: %s on channel %d, RSSI %d, auth %d\n", WIFI_SSID, WiFi.channel(i), WiFi.RSSI(i), WiFi.encryptionType(i));
-    }
-  }
-  if (!seen) Serial.printf("Wi-Fi scan: %s NOT seen on 2.4 GHz (%d networks found)\n", WIFI_SSID, found);
-  WiFi.scanDelete();
-
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.printf("Wi-Fi: connecting to %s\n", WIFI_SSID);
-
-  String path = String("/locket?token=") + DEVICE_TOKEN;
-#if BACKEND_USE_SSL
-  ws.beginSSL(BACKEND_HOST, BACKEND_PORT, path.c_str());
-#else
-  ws.begin(BACKEND_HOST, BACKEND_PORT, path.c_str());
-#endif
-  ws.onEvent(onWsEvent);
-  ws.setReconnectInterval(2000);
-  ws.enableHeartbeat(15000, 3000, 2);
+  net::begin();
+  portal::begin([] { return online(); }, FW_VERSION);
+  if (TIA_DIRECT) Serial.println("TIA_DIRECT: turns go to Tia on staging, no laptop backend");
 
   enterState(State::Offline, "boot");
 }
 
 void loop() {
-  static wl_status_t lastWifi = WL_IDLE_STATUS;
-  wl_status_t w = WiFi.status();
-  if (w != lastWifi) {
-    if (w == WL_CONNECTED)
-      Serial.printf("Wi-Fi: connected, IP %s, RSSI %d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    else if (lastWifi == WL_CONNECTED)
-      Serial.println("Wi-Fi: lost");
-    lastWifi = w;
-  }
-  // The core stops auto-reconnect after some failures (for example AUTH_FAIL),
-  // so start a new attempt every 20 s while not connected. A shorter interval
-  // cuts off attempts that are still in progress.
-  static uint32_t lastWifiTry = 0;
-  if (w != WL_CONNECTED && millis() - lastWifiTry > 20000) {
-    lastWifiTry = millis();
-    if (w != WL_IDLE_STATUS) {
-      Serial.println("Wi-Fi: retry");
-      WiFi.disconnect();
-      WiFi.begin(WIFI_SSID, WIFI_PASS);
-    }
-  }
+  net::loop();
+  portal::loop();
+  connectBackend();
+  readSerialCommand();
 
-  ws.loop();
+  if (wsStarted && WiFi.status() == WL_CONNECTED) ws.loop();
   uint32_t now = millis();
 
   int edge = pollButton();
@@ -409,8 +487,14 @@ void loop() {
       break;
 
     case State::Working:
-      if (!ws.isConnected()) enterState(State::Error, "connection lost while working");
-      else if (now - stateSince >= WORKING_TIMEOUT_MS) enterState(State::Error, "no answer in 30 s");
+      if (TIA_DIRECT) {
+        String why;
+        tia::Result r = tia::result(why);
+        if (r == tia::Result::Done) enterState(State::Done);
+        else if (r == tia::Result::Error) enterState(State::Error, why.c_str());
+        else if (now - stateSince >= WORKING_TIMEOUT_MS) enterState(State::Error, "no answer in 100 s");
+      } else if (!ws.isConnected()) enterState(State::Error, "connection lost while working");
+      else if (now - stateSince >= WORKING_TIMEOUT_MS) enterState(State::Error, "no answer in 100 s");
       break;
 
     case State::Done:
