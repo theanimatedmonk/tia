@@ -62,7 +62,7 @@ The locket is a thin client: it records while BOOT is held, streams the audio, a
 2. **Listening:** BOOT pressed. Send `start`, then read the mic and send 100 ms chunks (3,200 bytes of PCM) as binary frames. LED solid on.
 3. **Working:** BOOT released. Send `end`. LED blinks slowly until the backend answers.
 4. **Done:** backend sends `done`. LED gives two quick blinks, then back to Idle.
-5. **Error:** backend sends `error`, or there's no answer within 30 s. LED blinks rapidly for 2 s, then back to Idle.
+5. **Error:** backend sends `error`, or there's no answer within 100 s. LED blinks rapidly for 2 s, then back to Idle.
 
 **Rules**
 
@@ -143,7 +143,7 @@ If the request is not about an essay, answer it in one short sentence and do
 not mention drafts.
 ```
 
-**Claude Code flags (for speed and safety):** `--system-prompt` (short, replaces the default), `--tools ""` (no shell or file tools), `--strict-mcp-config --mcp-config` with only the blog MCP, `--allowedTools mcp__<name>`, `--setting-sources ""`, `--no-session-persistence`, and an empty working folder, so no CLAUDE.md, settings or claude.ai connectors load. A call with no tools takes about 2.5 s. The backend kills the call after 25 s, before the locket's 30 s limit.
+**Claude Code flags (for speed and safety):** `--system-prompt` (short, replaces the default), `--tools ""` (no shell or file tools), `--strict-mcp-config --mcp-config` with only the blog MCP, `--allowedTools mcp__<name>`, `--setting-sources ""`, `--no-session-persistence`, and an empty working folder, so no CLAUDE.md, settings or claude.ai connectors load. A call with no tools takes about 2.5 s. The backend kills the call after 90 s, before the locket's 100 s limit. A new draft with code art takes 15–30 s.
 
 **Your MCP:** listed in `backend/mcp.json` (see `mcp.example.json`). Claude Code supports HTTP, SSE and STDIO servers, so the MCP can stay local.
 
